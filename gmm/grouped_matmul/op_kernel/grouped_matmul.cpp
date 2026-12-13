@@ -260,6 +260,12 @@ constexpr static auto staticCFGtransB = GetGmmMatmulApiTiling(isWeightNZ, true);
                 op1.Init(x, user1, groupList, user1, gmmBaseParams_, &tPipe); \
                 op1.Process(); \
             } else { \
+                if constexpr (A8W4_KERNEL_TEMPLATE == GROUPED_MATMUL_A8W4_KERNEL_TEMPLATE_MSD_API_DEQUANT) { \
+                    GET_TILING_DATA_MEMBER(GMMTilingData, mmTilingData, packTiling_, tiling); \
+                    if (GetBlockIdx() == 0) { \
+                        PrepareActiveGroups(groupList, user1, gmmBaseParams_, packTiling_, &tPipe); \
+                    } \
+                } \
                 GMMA8W4PreProcess op1; \
                 op1.Init(x, x, groupList, user1, gmmBaseParams_, &tPipe); \
                 op1.Process(); \

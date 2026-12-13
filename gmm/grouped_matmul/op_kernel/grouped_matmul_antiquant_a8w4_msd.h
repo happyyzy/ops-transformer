@@ -44,6 +44,62 @@ constexpr uint64_t SYNC_AIC_TO_AIV = 5;
 constexpr uint32_t BUFFER_NUM = 1;
 constexpr uint32_t MM_BASE_BLOCK_OFFSET = 32768; // baseM * baseN = 128 * 256
 
+// MSD splits each INT8 row into two INT4 rows. When M is small, the tail
+// of the first output tile can hold one descriptor per active expert and
+// the descriptor count. The NZ and offset variants use different workspaces.
+constexpr uint32_t EXPERTS_PER_BLOCK = ONE_BLK_SIZE / sizeof(uint64_t);
+constexpr uint32_t EXPERT_ID_BITS = 32;
+
+__aicore__ inline GM_ADDR ActiveGroupAddr(GM_ADDR workspace, const GMMBaseParams& p, const TCubeTiling& mm)
+{
+    if (p.withOffset == WITH_OFFSET || p.isA8W4MSDPreNZ || p.m == 0 || p.m >= p.groupNum ||
+        AlignUp<EXPERTS_PER_BLOCK>(p.groupNum) > TOTAL_UB_SIZE / sizeof(uint64_t)) {
+        return nullptr;
+    }
+    const uint64_t rows = AlignUp<16>(2 * static_cast<uint64_t>(p.m));
+    const uint64_t tileBytes = MM_BASE_BLOCK_OFFSET * sizeof(half);
+    const uint64_t listBytes = AlignUp<EXPERTS_PER_BLOCK>(p.m + 1) * sizeof(uint64_t);
+    return rows * mm.baseN * sizeof(half) + listBytes <= tileBytes ? workspace + tileBytes - listBytes : nullptr;
+}
+
+__aicore__ inline void PrepareActiveGroups(GM_ADDR counts, GM_ADDR workspace, const GMMBaseParams& p,
+                                           const TCubeTiling& mm, TPipe* pipe)
+{
+    GM_ADDR active = ActiveGroupAddr(workspace, p, mm);
+    if (active == nullptr) {
+        return;
+    }
+    TBuf<TPosition::VECCALC> storage;
+    const uint32_t len = AlignUp<EXPERTS_PER_BLOCK>(p.groupNum);
+    pipe->InitBuffer(storage, len * sizeof(uint64_t));
+    auto local = storage.Get<uint64_t>();
+    GlobalTensor<uint64_t> src, dst;
+    src.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(counts));
+    dst.SetGlobalBuffer(reinterpret_cast<__gm__ uint64_t*>(active));
+    DataCopyExtParams copy{1, static_cast<uint32_t>(p.groupNum * sizeof(uint64_t)), 0, 0, 0};
+    DataCopyPadExtParams<uint64_t> padding{false, 0, 0, 0};
+    DataCopyPad(local, src, copy, padding);
+    SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    // Compact in place. Each nonempty expert owns at least one of the M
+    // input rows, so slot M is free for the count, including empty partitions.
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < p.groupNum; ++i) {
+        const uint64_t n = local.GetValue(i);
+        if (n != 0) {
+            local.SetValue(count++, (n << EXPERT_ID_BITS) | i);
+        }
+    }
+    local.SetValue(p.m, count);
+    SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    DataCopy(dst, local, AlignUp<EXPERTS_PER_BLOCK>(p.m + 1));
+    SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
+    // The existing activation preprocessing barrier publishes the list.
+    pipe->Reset();
+}
+
 template <typename T>
 __aicore__ inline void DataCopyPad2DA8W4(const LocalTensor<T> dst, const GlobalTensor<T> src, uint32_t dim1,
                                          uint32_t dim0, uint32_t srcDim0)
@@ -130,6 +186,7 @@ private:
     GlobalTensor<DTYPE_PERTOKEN_SCALE_A8W4MSD> perTokenScaleGm;
     GlobalTensor<DTYPE_OFFSET_A8W4MSD> offsetGm;
     GlobalTensor<int64_t> groupTokensGm;
+    bool compact = false;
     GlobalTensor<float> logitsGm;
     GlobalTensor<bfloat16_t> residualGm;
     GlobalTensor<int32_t> tokenRanksGm;
@@ -199,7 +256,10 @@ __aicore__ inline void GMMA8W4MSDCompute<mmType>::Init(GM_ADDR x, GM_ADDR weight
     biasGm.SetGlobalBuffer(GetTensorAddr<DTYPE_BIAS_A8W4MSD>(0, bias));
     scaleGm.SetGlobalBuffer(GetTensorAddr<DTYPE_SCALE_DEV_A8W4MSD>(0, scale));
     perTokenScaleGm.SetGlobalBuffer(reinterpret_cast<__gm__ DTYPE_PERTOKEN_SCALE_A8W4MSD*>(pertoken_scale));
-    groupTokensGm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(group_tokens));
+    GM_ADDR active = ActiveGroupAddr(workspace, *tiling, *mmTilingData);
+    compact = active != nullptr;
+    groupTokensGm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(
+        compact ? active : group_tokens));
     yGm.SetGlobalBuffer(GetTensorAddr<DTYPE_OUT>(0, y));
     if (withOffset == WITH_OFFSET) {
         xRowSumGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(workspace));
@@ -268,8 +328,11 @@ __aicore__ inline void GMMA8W4MSDCompute<mmType>::Process()
     if ASCEND_IS_AIC {
         SyncAll<false>();
     }
-    for (uint32_t groupIdx = 0, preCount = 0; groupIdx < tiling->groupNum; ++groupIdx) {
-        int32_t m = static_cast<int32_t>(groupTokensGm.GetValue(groupIdx));
+    const uint32_t groupCount = compact ? static_cast<uint32_t>(groupTokensGm.GetValue(tiling->m)) : tiling->groupNum;
+    for (uint32_t entry = 0, preCount = 0; entry < groupCount; ++entry) {
+        const uint64_t desc = groupTokensGm.GetValue(entry);
+        const uint32_t groupIdx = compact ? static_cast<uint32_t>(desc) : entry;
+        int32_t m = compact ? static_cast<int32_t>(desc >> EXPERT_ID_BITS) : static_cast<int32_t>(desc);
         if (m <= 0) {
             continue;
         }
