@@ -424,74 +424,67 @@ __aicore__ inline void MoeV3FullLoadBase<T>::CopyOutIdx()
 template <typename T>
 __aicore__ inline void MoeV3FullLoadBase<T>::ComputeExpertTokenCountOrCumsum()
 {
-    // compute
-    LocalTensor<int32_t> expandedExpertIdx = expandedExpertIdxCopyOutQueue_.DeQue<int32_t>();
-    LocalTensor<int64_t> expertTokensOut = expertTokensCopyOutQueue_.AllocTensor<int64_t>();
-    Duplicate(expertTokensOut.ReinterpretCast<int32_t>(), static_cast<int32_t>(0),
-              static_cast<int32_t>(expertCountElements_ * EXERPT_TOKENS_KEY_VALUE));
-    SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
-    int64_t i = 0;
-    int32_t lastExpertId = expandedExpertIdx.GetValue(0);
-    int32_t lastLastId = lastExpertId;
-    int64_t tokenCount = 0;
-    int64_t lastIndex = 0;
-    int64_t Offset = 0;
-    for (i = 1; i < actual_idx_num_; i++) {
-        if ((lastExpertId >= expertEnd_) || (lastExpertId < expertStart_)) {
-            break;
-        }
-        int32_t curExpertId = expandedExpertIdx.GetValue(i);
-        if (curExpertId != lastExpertId || curExpertId >= expertEnd_) {
-            int64_t expertOffset = lastExpertId - expertStart_;
-            if (expertTokensNumType_ == EXERPT_TOKENS_KEY_VALUE) {
-                expertTokensOut.SetValue(Offset * EXERPT_TOKENS_KEY_VALUE, lastExpertId);
-                expertTokensOut.SetValue(Offset * EXERPT_TOKENS_KEY_VALUE + 1, i - lastIndex);
-                Offset += 1;
-            } else if (expertTokensNumType_ == EXERPT_TOKENS_COUNT) {
-                expertTokensOut.SetValue(expertOffset, i - lastIndex);
-            } else {
-                for (int64_t j = lastLastId; j < lastExpertId; j++) {
-                    expertTokensOut.SetValue(j - expertStart_, tokenCount);
-                }
-                tokenCount += i - lastIndex;
-                expertTokensOut.SetValue(expertOffset, tokenCount);
-            }
-            lastIndex = i;
-            lastLastId = lastExpertId;
-            lastExpertId = curExpertId;
-        }
+    const bool pairs = expertTokensNumType_ == EXERPT_TOKENS_KEY_VALUE;
+    if (pairs && blockIdx_ != needCoreNum_ - 1) {
+        return;
     }
-    if ((i == actual_idx_num_) && ((lastExpertId >= expertStart_) && (lastExpertId < expertEnd_))) {
-        int64_t expertOffset = lastExpertId - expertStart_;
-        if (expertTokensNumType_ == EXERPT_TOKENS_KEY_VALUE) {
-            expertTokensOut.SetValue(Offset * EXERPT_TOKENS_KEY_VALUE, lastExpertId);
-            expertTokensOut.SetValue(Offset * EXERPT_TOKENS_KEY_VALUE + 1, i - lastIndex);
-        } else if (expertTokensNumType_ == EXERPT_TOKENS_COUNT) {
-            expertTokensOut.SetValue(expertOffset, i - lastIndex);
-        } else {
-            for (int64_t j = lastLastId; j < lastExpertId; j++) {
-                expertTokensOut.SetValue(j - expertStart_, tokenCount);
+    const int64_t chunk = Align(Ceil(expertCountElements_, needCoreNum_), sizeof(int64_t));
+    const int64_t first = pairs ? 0 : blockIdx_ * chunk;
+    if (first >= expertCountElements_) {
+        return;
+    }
+    const int64_t count = pairs ? expertCountElements_ : Min(chunk, expertCountElements_ - first);
+    auto sorted = expandedExpertIdxCopyOutQueue_.DeQue<int32_t>();
+    auto output = expertTokensCopyOutQueue_.AllocTensor<int64_t>();
+    if (pairs) {
+        Duplicate(output.ReinterpretCast<int32_t>(), static_cast<int32_t>(0),
+                  static_cast<int32_t>(count * EXERPT_TOKENS_KEY_VALUE));
+    }
+    SetWaitFlag<HardEvent::V_S>(HardEvent::V_S);
+    if (pairs) {
+        int64_t offset = 0;
+        for (int64_t start = 0; start < actual_idx_num_;) {
+            const int32_t id = sorted.GetValue(start);
+            if (id < expertStart_ || id >= expertEnd_) {
+                break;
             }
-            tokenCount += i - lastIndex;
-            expertTokensOut.SetValue(expertOffset, tokenCount);
-            for (int64_t j = lastExpertId; j < expertEnd_; j++) {
-                expertTokensOut.SetValue(j - expertStart_, tokenCount);
+            int64_t end = start + 1;
+            while (end < actual_idx_num_ && sorted.GetValue(end) == id) {
+                ++end;
             }
+            output.SetValue(offset++, id);
+            output.SetValue(offset++, end - start);
+            start = end;
         }
     } else {
-        if (expertTokensNumType_ == EXERPT_TOKENS_CUMSUM) {
-            for (int64_t j = lastLastId; j < expertEnd_; j++) {
-                expertTokensOut.SetValue(j - expertStart_, tokenCount);
+        // Each core owns a disjoint interval of expert IDs. Its sorted
+        // indices already contain the entire request, including preceding IDs.
+        int64_t lo = 0;
+        int64_t hi = actual_idx_num_;
+        const int64_t begin = expertStart_ + first;
+        while (lo < hi) {
+            const int64_t mid = (lo + hi) / 2;
+            const int32_t id = sorted.GetValue(mid);
+            if (id >= expertStart_ && id < begin) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
+        for (int64_t j = 0; j < count; ++j) {
+            const int64_t start = lo;
+            while (lo < actual_idx_num_ && sorted.GetValue(lo) == begin + j) {
+                ++lo;
+            }
+            output.SetValue(j, expertTokensNumType_ == EXERPT_TOKENS_COUNT ? lo - start : lo);
+        }
     }
-    expandedExpertIdxCopyOutQueue_.EnQue<int32_t>(expandedExpertIdx);
+    expandedExpertIdxCopyOutQueue_.EnQue<int32_t>(sorted);
     SetWaitFlag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
-    DataCopyExtParams copyParams{static_cast<uint16_t>(1),
-                                 static_cast<uint32_t>(expertCountElements_ * sizeof(int64_t)), 0, 0, 0};
-    DataCopyPad(expertTokensCountOrCumsumGm_, expertTokensOut, copyParams);
+    DataCopyExtParams copyParams{1, static_cast<uint32_t>(count * sizeof(int64_t)), 0, 0, 0};
+    DataCopyPad(expertTokensCountOrCumsumGm_[first], output, copyParams);
     SetWaitFlag<HardEvent::MTE3_V>(HardEvent::MTE3_V);
-    expertTokensCopyOutQueue_.FreeTensor(expertTokensOut);
+    expertTokensCopyOutQueue_.FreeTensor(output);
 }
 
 template <typename T>

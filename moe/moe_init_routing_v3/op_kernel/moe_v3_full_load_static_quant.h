@@ -101,7 +101,7 @@ __aicore__ inline void MoeV3FullLoadStaticQuant<T>::Process()
         if (this->blockIdx_ == 0) {
             this->CopyOutIdx();
         }
-        if (this->blockIdx_ == this->needCoreNum_ - 1 && this->expertTokensNumFlag_ == 1) {
+        if (this->blockIdx_ < this->needCoreNum_ && this->expertTokensNumFlag_ == 1) {
             this->ComputeExpertTokenCountOrCumsum();
         }
         if (this->blockIdx_ < this->needCoreNum_) {
